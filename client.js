@@ -148,8 +148,8 @@ window.__ModuleLoader__.load({
       'reader.larger': '放大字号',
       'reader.serif': '在宋体与黑体之间切换',
       'reader.font': '宋',
-      'reader.page': '第 {index}/{total} 屏',
-      'reader.chapterCount': '共 {n} 节',
+      'reader.pageOf': '第 {index}/{total} 页',
+      'reader.chapterLeft': '本章还剩 {n} 页',
       'reader.translate': '译',
       'reader.translateOn': '关闭译文，只看原文',
       'reader.translateOff': '显示译文，原文与译文对照',
@@ -792,6 +792,34 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Where the reader stands, in the numbers a printed book would show.
+     *
+     * A column is a page: one spread carries `columnsPerPage` of them, and the
+     * reader's position is its **right-hand** page — the one the eye lands on
+     * last. The chapter figure is inclusive, so the last page of a chapter
+     * reads "1 page left"; a spread that straddles a chapter boundary (the
+     * chapter's last page beside the next chapter's first) still reports 1
+     * rather than 0, because that page is still on screen.
+     *
+     * @param input - measured layout plus the live scroll offset.
+     * @returns the current page, the total pages, and the pages left in the chapter.
+     */
+    function pageReport({ scrollLeft, columnStride, columnsPerPage, maxScroll, clientWidth, totalColumns, offsets, chapter }) {
+      const stride = columnStride > 0 ? columnStride : 1;
+      const perSpread = Math.max(1, Math.round(columnsPerPage ?? 1));
+      // Measured when possible; otherwise from the scrollable width, where the
+      // flow ends one gap short of a whole number of strides.
+      const total = Number.isFinite(totalColumns) && totalColumns > 0
+        ? Math.round(totalColumns)
+        : Math.max(1, Math.round((Math.max(0, maxScroll) + (clientWidth ?? 0) + COLUMN_GAP) / stride));
+      const first = Math.max(0, Math.round((scrollLeft ?? 0) / stride));
+      const current = Math.min(total - 1, first + perSpread - 1);
+      const nextOffset = Array.isArray(offsets) ? offsets[chapter + 1] : undefined;
+      const last = (nextOffset === undefined ? total : Math.max(1, Math.round(nextOffset / stride))) - 1;
+      return { page: current + 1, pages: total, left: Math.max(1, last - current + 1) };
+    }
+
+    /**
      * The scroll offset that shows a saved chapter and page again, kept inside
      * that chapter so a type-size change cannot throw the reader into the next
      * one.
@@ -807,6 +835,30 @@ window.__ModuleLoader__.load({
       const wanted = base + (offset ?? 0) * pageStride;
       const next = offsets[chapter + 1];
       return Math.max(0, next === undefined ? wanted : Math.min(wanted, Math.max(base, next - pageStride)));
+    }
+
+    /**
+     * How many columns the flow really occupies.
+     *
+     * Scrolling alone cannot answer this: a container that fits its content
+     * reports no overflow, so a one-column page and a full two-column spread
+     * look identical from the scroll offset. The last box in the flow ends in
+     * the last column that has content, so its final client rect names it.
+     *
+     * @param flow - the multi-column element.
+     * @param columnStride - measured column width plus the gap.
+     * @returns the column count, or undefined when it cannot be measured.
+     */
+    function measureColumnCount(flow, columnStride) {
+      if (typeof flow?.getBoundingClientRect !== 'function' || !(columnStride > 0)) return undefined;
+      const last = flow.lastElementChild;
+      if (typeof last?.getClientRects !== 'function') return undefined;
+      const rects = last.getClientRects();
+      if (rects.length === 0) return undefined;
+      const base = flow.getBoundingClientRect().left;
+      const left = rects[rects.length - 1].left;
+      if (!Number.isFinite(base) || !Number.isFinite(left)) return undefined;
+      return Math.max(1, Math.round((left - base) / columnStride) + 1);
     }
 
     /**
@@ -1039,6 +1091,9 @@ window.__ModuleLoader__.load({
       const requested = React.useRef(new Set());
       const anchorParagraph = React.useRef('');
       const [spread, setSpread] = React.useState({ index: 1, total: 1 });
+      // Page numbers for the footer: the right-hand page of the spread, and how
+      // much of the current chapter is left.
+      const [paging, setPaging] = React.useState({ page: 1, pages: 1, left: 1 });
       const [activeChapter, setActiveChapter] = React.useState(0);
       // The chapter whose head is already on screen or one page away; its
       // translation is fetched before the reader turns into it.
@@ -1073,12 +1128,14 @@ window.__ModuleLoader__.load({
         const columnStride = measureColumnStride(element) ?? (width + COLUMN_GAP);
         const columnsPerPage = Math.max(1, Math.round((width + COLUMN_GAP) / columnStride));
         const pageStride = columnsPerPage * columnStride;
+        const flow = typeof element.querySelector === 'function' ? element.querySelector('.bks-pages') : undefined;
         layout.current = {
           key,
           offsets,
           columnStride,
           pageStride,
           columnsPerPage,
+          totalColumns: measureColumnCount(flow, columnStride),
           maxScroll: Math.max(0, (element.scrollWidth ?? width) - width),
         };
         return layout.current;
@@ -1239,6 +1296,18 @@ window.__ModuleLoader__.load({
         setSpread((previous) => (previous.total === located.pages && previous.index === located.index
           ? previous
           : { total: located.pages, index: located.index }));
+        const report = pageReport({
+          scrollLeft: element.scrollLeft ?? 0,
+          columnStride: info.columnStride,
+          columnsPerPage: info.columnsPerPage,
+          totalColumns: info.totalColumns,
+          maxScroll: info.maxScroll,
+          clientWidth: width,
+          offsets: info.offsets,
+          chapter: located.chapter,
+        });
+        setPaging((previous) => (previous.page === report.page && previous.pages === report.pages
+          && previous.left === report.left ? previous : report));
         setActiveChapter((previous) => (previous === located.chapter ? previous : located.chapter));
         const candidate = nextChapterToPrefetch({
           offsets: info.offsets,
@@ -1509,9 +1578,10 @@ window.__ModuleLoader__.load({
         : bilingual && translating.index === activeChapter && translating.total > 0
           ? h('span', null, t('reader.translating', { done: translating.done, total: translating.total }))
           : null;
-      const pageText = `${t('reader.page', { index: spread.index, total: spread.total })}${
-        chapters.length > 1 ? ` · ${t('reader.chapterCount', { n: chapters.length })}` : ''
-      }`;
+      const pageText = [
+        t('reader.pageOf', { index: paging.page, total: paging.pages }),
+        reader.kind === 'epub' ? t('reader.chapterLeft', { n: paging.left }) : undefined,
+      ].filter(Boolean).join(' · ');
       const foot = h('div', { className: 'bks-reader-foot' },
         h('span', null, chapterTitle),
         h('span', { className: 'bks-foot-right' }, footStatus, footPartial, h('span', null, pageText)));
@@ -2407,8 +2477,8 @@ window.__ModuleLoader__.load({
           'reader.translateFailed': 'translation failed',
           'reader.translateRetry': 'retry',
           'reader.translatePartial': '{n} untranslated',
-          'reader.page': 'Screen {index}/{total}',
-          'reader.chapterCount': '{n} sections',
+          'reader.pageOf': 'Page {index}/{total}',
+          'reader.chapterLeft': '{n} left in this chapter',
           'settings.title': 'Bookshelf settings',
           'settings.douban': 'Douban user id',
           'settings.doubanHint': 'The part after /people/ in a Douban profile URL, for example 1234567.',
@@ -2478,7 +2548,7 @@ window.__ModuleLoader__.load({
         bookMeta,
         fmtSize,
         reading: { readProgress, writeProgress },
-        paging: { locateInBook, scrollForPosition, snapToColumn, wheelDelta, wheelPage },
+        paging: { locateInBook, measureColumnCount, pageReport, scrollForPosition, snapToColumn, wheelDelta, wheelPage },
         translation: { batchesOf, prefersEnglish, languageSample, isChineseBook, readTranslateChoice, writeTranslateChoice, nextChapterToPrefetch },
         components: { BookCard, DetailSheet, Reader, SettingsForm, LibrarySection, PaperCard, BundleSettingsCard } },
     };

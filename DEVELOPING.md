@@ -33,6 +33,7 @@ plugin/
 
 写在这里，免得以后重新踩一遍：
 
+- **页码口径**：一栏就是一页，双栏并排时「当前页」取右侧那一栏。总列数优先**实测**（`measureColumnCount`：流里最后一个盒子的最后一段 client rect 落在哪一栏），因为只装得下一栏的内容不会产生滚动、光看 `scrollWidth` 分不出「一栏」和「两栏」；实测不到时才退回 `(maxScroll + clientWidth + gap) / columnStride`。本章剩余是**含当前页**的计数，并夹到最小 1，所以章节最后一页、以及「章末页与下一章首页同屏」都显示 1 而不是 0。
 - **下一章预取**：整本是一条连续流，章节末尾那页已经露着下一章开头；`nextChapterToPrefetch()` 在实测栏宽/偏移上判断下一章是否落在「当前页 + 一页」以内，命中就调用 `translateChapter(index, { background: true })` 静默翻译（不占底部进度、失败不报页面级错误，只删掉 `requested` 标记留给前台重试）。译文插在当前视口之后，`anchorParagraph` 保证当前页不跳。
 - **译文只在开关打开时渲染**：`translated` 缓存可以留着，但渲染层以 `bilingual` 为准，关掉立即隐藏；重新打开直接复用缓存，不再发请求。
 - **翻译通道**：优先用宿主 `translator` 服务，拿不到就退回插件自带的匿名 Google `translate_a/t` 批量端点（一次最多 20 段 / 5000 字，一章通常一个请求）。不用 `translate_a/single`——它只收单段 `q`，突发几个请求就 429。`translator` 在 profile 级插件里通常是 `undefined`，且默认的 Bing 通道 `edge.microsoft.com/translate/auth` 已经 404，所以不能当唯一通道。
